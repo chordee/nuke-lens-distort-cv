@@ -452,31 +452,33 @@ public:
             return;
         }
 
-        // Build full-frame cache on first call (double-checked lock)
+        // Held for the whole call: later calls may add channels to the cache.
+        Guard guard(_lock);
         if (_isFirstTime) {
-            Guard guard(_lock);
-            if (_isFirstTime) {
-                _buildCache(outW, outH, channels);
-                _isFirstTime = false;
-            }
+            _outputCache.clear();
+            _isFirstTime = false;
         }
+
+        // Build the full frame for channels not cached yet. Nuke may ask for
+        // more channels later without a new _validate() (e.g. RGB, then alpha).
+        ChannelSet missing = channels;
+        foreach(chan, channels) {
+            if (_outputCache.count(chan))
+                missing -= chan;
+        }
+        if (missing)
+            _buildCache(outW, outH, missing);
 
         // Nuke row 0 = bottom; OpenCV row 0 = top
         const int cvRow = (outH - 1) - y;
 
-        // Pass through any channels we didn't process
-        ChannelSet passThrough = channels;
-        foreach(chan, channels) {
-            if (_outputCache.count(chan))
-                passThrough -= chan;
-        }
-        if (passThrough)
-            input(0)->get(y, x, r, passThrough, row);
-
         // Copy cached output
         foreach(chan, channels) {
             const auto it = _outputCache.find(chan);
-            if (it == _outputCache.end()) continue;
+            if (it == _outputCache.end()) {   // build aborted
+                row.erase(chan);
+                continue;
+            }
 
             float* out = row.writable(chan);
             const float* src = it->second.ptr<float>(cvRow) + x;
@@ -737,11 +739,9 @@ private:
     }
 
     // ── _buildCache ───────────────────────────────────────────────────────────
-    // Called with _lock held.
+    // Adds the given channels to the cache. Called with _lock held.
     void _buildCache(int outW, int outH, ChannelMask channels)
     {
-        _outputCache.clear();
-
         // In expand mode the input dimensions differ from the output.
         const int inW = input(0)->info().w();
         const int inH = input(0)->info().h();
@@ -781,6 +781,97 @@ private:
 
             _outputCache[chan] = std::move(dstMat);
         }
+    }
+
+    // ── Perspective inverse ───────────────────────────────────────────────────
+    // Radial factor d at squared radius r2, and its derivative dd = d(d)/d(r2).
+    double _radial(double r2, double& dd) const
+    {
+        const double r4 = r2*r2, r6 = r4*r2;
+        const double denom = 1.0 + _k4*r2 + _k5*r4 + _k6*r6;
+        const double d = (1.0 + _k1*r2 + _k2*r4 + _k3*r6) / denom;
+        dd = (_k1 + 2.0*_k2*r2 + 3.0*_k3*r4 - d*(_k4 + 2.0*_k5*r2 + 3.0*_k6*r4)) / denom;
+        return d;
+    }
+
+    // Strong barrel distortion folds back: r*d(r) rises only up to some radius,
+    // and past it has no unique inverse. Returns that radius, or a smaller one
+    // where r*d(r) already reaches rdMax.
+    double _invertibleRadius(double rdMax) const
+    {
+        double dd;
+        double r = 0.0;
+        while (r < 100.0 && r * _radial(r*r, dd) < rdMax) {
+            double step = 0.001 * (1.0 + r);
+            auto rising = [&](double q) {
+                const double d = _radial(q*q, dd);
+                return d > 0.0 && d + 2.0*q*q*dd > 0.0;
+            };
+            if (!rising(r + step)) {
+                for (int i = 0; i < 50; ++i) {
+                    step *= 0.5;
+                    if (rising(r + step)) r += step;
+                }
+                break;
+            }
+            r += step;
+        }
+        return r;
+    }
+
+    // Inverts the Brown-Conrady model at (xd, yd). rMax comes from
+    // _invertibleRadius and rdLimit = rMax*d(rMax).
+    // Returns false if no source point exists.
+    bool _undistortPoint(double xd, double yd, double rMax, double rdLimit,
+                         double& xu, double& yu) const
+    {
+        const bool   tangential = (_p1 != 0.0 || _p2 != 0.0);
+        const double rd = std::sqrt(xd*xd + yd*yd);
+        if (rd > rdLimit && !tangential) return false;
+
+        // Radial part: r*d(r) rises on [0, rMax], so the root is unique there.
+        // Newton steps, replaced by bisection when they leave the bracket.
+        double dd;
+        double r = std::min(rd, rMax);
+        if (rd <= rdLimit) {
+            double lo = 0.0, hi = rMax;
+            for (int iter = 0; iter < 60; ++iter) {
+                const double d   = _radial(r*r, dd);
+                const double err = r*d - rd;
+                if (err > 0.0) hi = r; else lo = r;
+                double next = r - err / (d + 2.0*r*r*dd);
+                if (!(next >= lo && next <= hi)) next = 0.5 * (lo + hi);
+                const double step = std::abs(next - r);
+                r = next;
+                if (step < 1e-12) break;
+            }
+        }
+        // The tangential terms move the fold slightly. Start inside it, where
+        // Newton approaches the root without overshooting.
+        if (tangential) r = std::min(r, 0.95 * rMax);
+
+        const double scale = (rd > 0.0) ? r / rd : 1.0;
+        xu = xd * scale;
+        yu = yd * scale;
+        if (!tangential) return true;
+
+        // Full model: 2D Newton, accepted only once it maps back to (xd, yd).
+        for (int iter = 0; iter < 20; ++iter) {
+            const double r2 = xu*xu + yu*yu;
+            if (r2 > 1.21 * rMax*rMax) return false;   // 1.1 * rMax: past the fold
+            const double d  = _radial(r2, dd);
+            const double ex = xu*d + 2.0*_p1*xu*yu + _p2*(r2 + 2.0*xu*xu) - xd;
+            const double ey = yu*d + _p1*(r2 + 2.0*yu*yu) + 2.0*_p2*xu*yu - yd;
+            if (std::abs(ex) + std::abs(ey) < 1e-10) return true;
+            const double jxx = d + 2.0*xu*xu*dd + 2.0*_p1*yu + 6.0*_p2*xu;
+            const double jyy = d + 2.0*yu*yu*dd + 6.0*_p1*yu + 2.0*_p2*xu;
+            const double jxy = 2.0*xu*yu*dd + 2.0*_p1*xu + 2.0*_p2*yu;
+            const double det = jxx*jyy - jxy*jxy;
+            if (!(det > 0.0)) return false;
+            xu -= (jyy*ex - jxy*ey) / det;
+            yu -= (jxx*ey - jxy*ex) / det;
+        }
+        return false;
     }
 
     // ── _buildMaps ────────────────────────────────────────────────────────────
@@ -839,6 +930,17 @@ private:
         mapY.create(outSz, CV_32FC1);
 
         constexpr double EPS = 1e-8;
+
+        // Invertible range for perspective distort. Look twice as far as the
+        // farthest output pixel, to leave room for the tangential terms.
+        double rMax = 0.0, rdLimit = 0.0;
+        if (!_isFisheye && _mode != 0) {
+            const double rx = std::max(std::abs(ocx), std::abs(outW - 1 - ocx)) / ofx;
+            const double ry = std::max(std::abs(ocy), std::abs(outH - 1 - ocy)) / ofy;
+            rMax = _invertibleRadius(2.0 * std::sqrt(rx*rx + ry*ry));
+            double dd;
+            rdLimit = rMax * _radial(rMax*rMax, dd);
+        }
 
         for (int row = 0; row < outH; ++row) {
             float* pX = mapX.ptr<float>(row);
@@ -919,35 +1021,15 @@ private:
                     } else {
                         // PERSPECTIVE DISTORT
                         // Output pixel in K_orig space → source pixel in K_new (input) space.
-                        // Fixed-point iterate to invert the distortion model, with the
-                        // same update as OpenCV undistortPoints (which stops at 5
-                        // iterations, leaving several pixels of error in wide corners).
                         const double xd = (col - ocx) / ofx;
                         const double yd = (row - ocy) / ofy;
-                        double xu = xd, yu = yd;
-                        bool valid = true;
-                        for (int iter = 0; iter < 40; ++iter) {
-                            const double r2 = xu*xu + yu*yu;
-                            const double r4 = r2*r2, r6 = r4*r2;
-                            const double invD = (1.0 + _k4*r2 + _k5*r4 + _k6*r6)
-                                              / (1.0 + _k1*r2 + _k2*r4 + _k3*r6);
-                            const double nx = (xd - 2.0*_p1*xu*yu - _p2*(r2 + 2.0*xu*xu)) * invD;
-                            const double ny = (yd - _p1*(r2 + 2.0*yu*yu) - 2.0*_p2*xu*yu) * invD;
-                            const double step = std::abs(nx - xu) + std::abs(ny - yu);
-                            xu = nx;
-                            yu = ny;
-                            // Strong barrel distortion folds back: beyond the fold no
-                            // source point exists and the iteration diverges. Written
-                            // so that NaN also counts as invalid.
-                            valid = (invD > 0.0) && (step < 1e3);
-                            if (!valid || step < 1e-10) break;
-                        }
-                        if (valid) {
+                        double xu, yu;
+                        if (_undistortPoint(xd, yd, rMax, rdLimit, xu, yu)) {
                             // Project undistorted coords through K_new to get source pixel
                             pX[col] = static_cast<float>(xu * nfx + ncx);
                             pY[col] = static_cast<float>(yu * nfy + ncy);
                         } else {
-                            // Outside the support of every filter → black
+                            // No source point: outside the support of every filter → black
                             pX[col] = -10.0f;
                             pY[col] = -10.0f;
                         }
