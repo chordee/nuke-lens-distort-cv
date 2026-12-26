@@ -814,15 +814,18 @@ private:
     struct InverseRange { double rIn, rdIn, rOut, rdOut; };
 
     // Smallest radius where the radial slope drops to minSlope*r, or a smaller
-    // one where r*d(r) already reaches rdMax.
+    // one where the full model is sure to have reached rdMax: the tangential
+    // terms can pull a point inwards by at most 3*|p|*r^2 = |minSlope|/2 * r^2.
     double _foldRadius(double rdMax, double minSlope) const
     {
         double dd;
         double r = 0.0;
-        // Relative to rdMax, so that a large request alone never reaches the cap:
-        // it only stops models that shrink radii a million times or more.
-        const double cap = 1e6 * (1.0 + rdMax);
-        while (r < cap && r * _radial(r*r, dd) < rdMax) {
+        // Relative to rdMax, so that a large request alone never reaches the cap.
+        // It ends the outer search when strong tangential terms leave no limit
+        // to find, and models that shrink radii a million times or more.
+        const double cap  = 1e6 * (1.0 + rdMax);
+        const double pull = 0.5 * std::abs(minSlope);
+        while (r < cap && r * (_radial(r*r, dd) - pull*r) < rdMax) {
             double step = 0.001 * (1.0 + r);
             auto rising = [&](double q) {
                 const double d = _radial(q*q, dd);
