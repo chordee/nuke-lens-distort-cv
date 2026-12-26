@@ -17,7 +17,7 @@ OpenCV-based lens distortion / undistortion node for Nuke 15+.
 - Remap maps cached and only rebuilt when parameters change
 - **NeRFStudio JSON import** — load camera intrinsics from one or two `transforms.json` files
 - Self-contained: OpenCV statically linked into the DLL/SO (no runtime dependency)
-- Matches output of Python `cv2.initUndistortRectifyMap` / `cv2.undistortPoints` / `cv2.fisheye.*` exactly
+- Same camera models and coefficient conventions as Python `cv2.initUndistortRectifyMap` / `cv2.undistortPoints` / `cv2.fisheye.*`. Perspective **Distort** solves the inverse more precisely than `cv2.undistortPoints`, so results can differ from it on wide-angle lenses (see [Notes](#notes))
 
 ## Coefficients convention
 
@@ -133,6 +133,12 @@ vcpkg install --triplet x64-windows-static-md-v143 `
 
 > **Note:** The first run compiles OpenCV from source (~2–3 min per toolset).
 > Subsequent runs restore from the local binary cache in seconds.
+
+> **Upgrading:** Whenever a file in `triplets/` changes, run this step again
+> before rebuilding the plugin. CMake does not do it for you, and the plugin
+> would link the old OpenCV. A `vcpkg_installed_vs2022` built before the
+> `_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR` change can make Nuke 17 fail to load
+> the plugin with "DLL initialization routine failed".
 
 ### Step 4 — Configure
 
@@ -375,9 +381,11 @@ nuke-lens-distort-cv/
   work is done in plain single-threaded C++ loops. Only
   `cv::fisheye::estimateNewCameraMatrixForUndistortRectify` is called from
   OpenCV (pure matrix math, no threading).
-- **Perspective distort** uses 10-iteration fixed-point (successive-
-  approximation) iteration to invert the Brown-Conrady model — the same
-  scheme as OpenCV's `undistortPoints`. **Perspective undistort** applies
+- **Perspective distort** inverts the Brown-Conrady model with Newton's
+  method, run to convergence. OpenCV's `undistortPoints` stops at 5
+  fixed-point iterations, so results differ from it in the corners of
+  wide-angle lenses. Pixels beyond the range the model can invert
+  (strong barrel distortion) are black. **Perspective undistort** applies
   the forward model directly. The output camera matrix equals K (matching Python's `K.copy()`
   behaviour); the Alpha knob has no effect in perspective mode.
 - **Fisheye distort** uses Newton iteration on θ to invert the equidistant

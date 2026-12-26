@@ -56,6 +56,7 @@ if(WIN32)
 
     target_compile_definitions(LensDistortCV PRIVATE
         _CRT_SECURE_NO_WARNINGS
+        _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR  # match OpenCV, see the v143 triplet
     )
 
     target_link_libraries(LensDistortCV PRIVATE
