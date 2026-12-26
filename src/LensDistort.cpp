@@ -819,8 +819,10 @@ private:
     {
         double dd;
         double r = 0.0;
-        // The cap only stops models that level off below rdMax.
-        while (r < 1e6 && r * _radial(r*r, dd) < rdMax) {
+        // Relative to rdMax, so that a large request alone never reaches the cap:
+        // it only stops models that shrink radii a million times or more.
+        const double cap = 1e6 * (1.0 + rdMax);
+        while (r < cap && r * _radial(r*r, dd) < rdMax) {
             double step = 0.001 * (1.0 + r);
             auto rising = [&](double q) {
                 const double d = _radial(q*q, dd);
