@@ -794,18 +794,37 @@ private:
         return d;
     }
 
-    // Strong barrel distortion folds back: r*d(r) rises only up to some radius,
-    // and past it has no unique inverse. Returns that radius, or a smaller one
-    // where r*d(r) already reaches rdMax.
-    double _invertibleRadius(double rdMax) const
+    // Jacobian of the full model at (x, y). It is symmetric; returns true while
+    // it is positive definite, i.e. before the distortion folds back.
+    bool _jacobian(double x, double y, double& d,
+                   double& jxx, double& jxy, double& jyy) const
+    {
+        double dd;
+        d = _radial(x*x + y*y, dd);
+        jxx = d + 2.0*x*x*dd + 2.0*_p1*y + 6.0*_p2*x;
+        jyy = d + 2.0*y*y*dd + 6.0*_p1*y + 2.0*_p2*x;
+        jxy = 2.0*x*y*dd + 2.0*_p1*x + 2.0*_p2*y;
+        return jxx > 0.0 && jxx*jyy - jxy*jxy > 0.0;
+    }
+
+    // Strong barrel distortion folds back, and past the fold the model has no
+    // unique inverse. The tangential terms change the slope by at most 6*r*|p|,
+    // so the fold lies between two radii: up to rIn every direction can be
+    // inverted, past rOut none can. rdIn / rdOut are the distorted radii there.
+    struct InverseRange { double rIn, rdIn, rOut, rdOut; };
+
+    // Smallest radius where the radial slope drops to minSlope*r, or a smaller
+    // one where r*d(r) already reaches rdMax.
+    double _foldRadius(double rdMax, double minSlope) const
     {
         double dd;
         double r = 0.0;
-        while (r < 100.0 && r * _radial(r*r, dd) < rdMax) {
+        // The cap only stops models that level off below rdMax.
+        while (r < 1e6 && r * _radial(r*r, dd) < rdMax) {
             double step = 0.001 * (1.0 + r);
             auto rising = [&](double q) {
                 const double d = _radial(q*q, dd);
-                return d > 0.0 && d + 2.0*q*q*dd > 0.0;
+                return d > minSlope*q && d + 2.0*q*q*dd > minSlope*q;
             };
             if (!rising(r + step)) {
                 for (int i = 0; i < 50; ++i) {
@@ -819,23 +838,33 @@ private:
         return r;
     }
 
-    // Inverts the Brown-Conrady model at (xd, yd). rMax comes from
-    // _invertibleRadius and rdLimit = rMax*d(rMax).
+    InverseRange _inverseRange(double rdMax) const
+    {
+        const double p = std::sqrt(_p1*_p1 + _p2*_p2);
+        double dd;
+        InverseRange g;
+        g.rIn   = _foldRadius(rdMax,  6.0*p);
+        g.rdIn  = g.rIn * _radial(g.rIn*g.rIn, dd);
+        g.rOut  = _foldRadius(rdMax, -6.0*p);
+        g.rdOut = g.rOut * _radial(g.rOut*g.rOut, dd) + 3.0*p*g.rOut*g.rOut;
+        return g;
+    }
+
+    // Inverts the Brown-Conrady model at (xd, yd).
     // Returns false if no source point exists.
-    bool _undistortPoint(double xd, double yd, double rMax, double rdLimit,
+    bool _undistortPoint(double xd, double yd, const InverseRange& g,
                          double& xu, double& yu) const
     {
-        const bool   tangential = (_p1 != 0.0 || _p2 != 0.0);
         const double rd = std::sqrt(xd*xd + yd*yd);
-        if (rd > rdLimit && !tangential) return false;
+        if (rd > g.rdOut) return false;
 
-        // Radial part: r*d(r) rises on [0, rMax], so the root is unique there.
+        // Radial part: r*d(r) rises on [0, rIn], so the root is unique there.
         // Newton steps, replaced by bisection when they leave the bracket.
-        double dd;
-        double r = std::min(rd, rMax);
-        if (rd <= rdLimit) {
-            double lo = 0.0, hi = rMax;
+        double r = std::min(rd, g.rIn);
+        if (rd <= g.rdIn) {
+            double lo = 0.0, hi = g.rIn;
             for (int iter = 0; iter < 60; ++iter) {
+                double dd;
                 const double d   = _radial(r*r, dd);
                 const double err = r*d - rd;
                 if (err > 0.0) hi = r; else lo = r;
@@ -846,9 +875,8 @@ private:
                 if (step < 1e-12) break;
             }
         }
-        // The tangential terms move the fold slightly. Start inside it, where
-        // Newton approaches the root without overshooting.
-        if (tangential) r = std::min(r, 0.95 * rMax);
+        const bool tangential = (_p1 != 0.0 || _p2 != 0.0);
+        if (tangential) r = std::min(r, 0.95 * g.rIn);
 
         const double scale = (rd > 0.0) ? r / rd : 1.0;
         xu = xd * scale;
@@ -856,18 +884,30 @@ private:
         if (!tangential) return true;
 
         // Full model: 2D Newton, accepted only once it maps back to (xd, yd).
-        for (int iter = 0; iter < 20; ++iter) {
+        double d, jxx, jxy, jyy;
+        double px = 0.0, py = 0.0;   // last point before the fold
+        for (int iter = 0; iter < 30; ++iter) {
             const double r2 = xu*xu + yu*yu;
-            if (r2 > 1.21 * rMax*rMax) return false;   // 1.1 * rMax: past the fold
-            const double d  = _radial(r2, dd);
+            if (!_jacobian(xu, yu, d, jxx, jxy, jyy) || r2 > g.rOut*g.rOut) {
+                // Stepped past the fold: go back halfway.
+                xu = 0.5 * (xu + px);
+                yu = 0.5 * (yu + py);
+                continue;
+            }
             const double ex = xu*d + 2.0*_p1*xu*yu + _p2*(r2 + 2.0*xu*xu) - xd;
             const double ey = yu*d + _p1*(r2 + 2.0*yu*yu) + 2.0*_p2*xu*yu - yd;
-            if (std::abs(ex) + std::abs(ey) < 1e-10) return true;
-            const double jxx = d + 2.0*xu*xu*dd + 2.0*_p1*yu + 6.0*_p2*xu;
-            const double jyy = d + 2.0*yu*yu*dd + 6.0*_p1*yu + 2.0*_p2*xu;
-            const double jxy = 2.0*xu*yu*dd + 2.0*_p1*xu + 2.0*_p2*yu;
+            if (std::abs(ex) + std::abs(ey) < 1e-10) {
+                // Between rIn and rOut, make sure no fold lies on the way here.
+                const double ru = std::sqrt(r2);
+                for (int i = 0; i < 16 && ru > g.rIn; ++i) {
+                    const double t = (g.rIn + (ru - g.rIn) * i / 16.0) / ru;
+                    if (!_jacobian(xu*t, yu*t, d, jxx, jxy, jyy)) return false;
+                }
+                return true;
+            }
             const double det = jxx*jyy - jxy*jxy;
-            if (!(det > 0.0)) return false;
+            px = xu;
+            py = yu;
             xu -= (jyy*ex - jxy*ey) / det;
             yu -= (jxx*ey - jxy*ex) / det;
         }
@@ -933,13 +973,11 @@ private:
 
         // Invertible range for perspective distort. Look twice as far as the
         // farthest output pixel, to leave room for the tangential terms.
-        double rMax = 0.0, rdLimit = 0.0;
+        InverseRange range = {};
         if (!_isFisheye && _mode != 0) {
             const double rx = std::max(std::abs(ocx), std::abs(outW - 1 - ocx)) / ofx;
             const double ry = std::max(std::abs(ocy), std::abs(outH - 1 - ocy)) / ofy;
-            rMax = _invertibleRadius(2.0 * std::sqrt(rx*rx + ry*ry));
-            double dd;
-            rdLimit = rMax * _radial(rMax*rMax, dd);
+            range = _inverseRange(2.0 * std::sqrt(rx*rx + ry*ry));
         }
 
         for (int row = 0; row < outH; ++row) {
@@ -1024,7 +1062,7 @@ private:
                         const double xd = (col - ocx) / ofx;
                         const double yd = (row - ocy) / ofy;
                         double xu, yu;
-                        if (_undistortPoint(xd, yd, rMax, rdLimit, xu, yu)) {
+                        if (_undistortPoint(xd, yd, range, xu, yu)) {
                             // Project undistorted coords through K_new to get source pixel
                             pX[col] = static_cast<float>(xu * nfx + ncx);
                             pY[col] = static_cast<float>(yu * nfy + ncy);
