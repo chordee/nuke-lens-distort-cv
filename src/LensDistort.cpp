@@ -919,27 +919,38 @@ private:
                     } else {
                         // PERSPECTIVE DISTORT
                         // Output pixel in K_orig space → source pixel in K_new (input) space.
-                        // Fixed-point iterate to invert the distortion model
-                        // (OpenCV undistortPoints stops at 5 iterations, which leaves
-                        // several pixels of error in wide-angle corners).
+                        // Fixed-point iterate to invert the distortion model, with the
+                        // same update as OpenCV undistortPoints (which stops at 5
+                        // iterations, leaving several pixels of error in wide corners).
                         const double xd = (col - ocx) / ofx;
                         const double yd = (row - ocy) / ofy;
                         double xu = xd, yu = yd;
+                        bool valid = true;
                         for (int iter = 0; iter < 40; ++iter) {
                             const double r2 = xu*xu + yu*yu;
                             const double r4 = r2*r2, r6 = r4*r2;
-                            const double denom = 1.0 + _k4*r2 + _k5*r4 + _k6*r6;
-                            const double d = (1.0 + _k1*r2 + _k2*r4 + _k3*r6)
-                                           / (denom != 0.0 ? denom : 1.0);
-                            const double ex = xd - (xu*d + 2.0*_p1*xu*yu + _p2*(r2 + 2.0*xu*xu));
-                            const double ey = yd - (yu*d + _p1*(r2 + 2.0*yu*yu) + 2.0*_p2*xu*yu);
-                            xu += ex;
-                            yu += ey;
-                            if (std::abs(ex) + std::abs(ey) < 1e-10) break;
+                            const double invD = (1.0 + _k4*r2 + _k5*r4 + _k6*r6)
+                                              / (1.0 + _k1*r2 + _k2*r4 + _k3*r6);
+                            const double nx = (xd - 2.0*_p1*xu*yu - _p2*(r2 + 2.0*xu*xu)) * invD;
+                            const double ny = (yd - _p1*(r2 + 2.0*yu*yu) - 2.0*_p2*xu*yu) * invD;
+                            const double step = std::abs(nx - xu) + std::abs(ny - yu);
+                            xu = nx;
+                            yu = ny;
+                            // Strong barrel distortion folds back: beyond the fold no
+                            // source point exists and the iteration diverges. Written
+                            // so that NaN also counts as invalid.
+                            valid = (invD > 0.0) && (step < 1e3);
+                            if (!valid || step < 1e-10) break;
                         }
-                        // Project undistorted coords through K_new to get source pixel
-                        pX[col] = static_cast<float>(xu * nfx + ncx);
-                        pY[col] = static_cast<float>(yu * nfy + ncy);
+                        if (valid) {
+                            // Project undistorted coords through K_new to get source pixel
+                            pX[col] = static_cast<float>(xu * nfx + ncx);
+                            pY[col] = static_cast<float>(yu * nfy + ncy);
+                        } else {
+                            // Outside the support of every filter → black
+                            pX[col] = -10.0f;
+                            pY[col] = -10.0f;
+                        }
                     }
                 }
             }

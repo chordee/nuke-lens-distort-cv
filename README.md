@@ -378,7 +378,8 @@ nuke-lens-distort-cv/
 - **Perspective distort** uses fixed-point (successive-approximation)
   iteration, up to 40 steps, to invert the Brown-Conrady model. OpenCV's
   `undistortPoints` stops at 5 iterations, so results differ from it in the
-  corners of wide-angle lenses. **Perspective undistort** applies
+  corners of wide-angle lenses. Pixels beyond the range the model can invert
+  (strong barrel distortion) are black. **Perspective undistort** applies
   the forward model directly. The output camera matrix equals K (matching Python's `K.copy()`
   behaviour); the Alpha knob has no effect in perspective mode.
 - **Fisheye distort** uses Newton iteration on θ to invert the equidistant
