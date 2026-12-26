@@ -787,7 +787,7 @@ private:
     // Builds pixel-space lookup maps (mapX, mapY) of size outH × outW.
     // Each entry maps: output pixel (col, row) → source pixel in input image.
     //
-    // Standard mode (expandMode = false): K_new = K_orig = K.
+    // Standard mode (expandMode = false): K_orig = K; K_new = K, except in fisheye.
     // Expand mode   (expandMode = true):  two different K matrices.
     //
     // Fisheye mode: equidistant OpenCV model, manual pixel loops (no parallel_for_).
@@ -820,7 +820,7 @@ private:
         }
 
         // ── K_orig (distorted space) ──────────────────────────────────────────
-        // Standard mode: K_orig = K_new.
+        // Standard mode: K_orig = K (equals K_new in perspective, not in fisheye).
         // Expand mode:
         //   Undistort: K_orig is the input canvas  → scale to inW/inH
         //   Distort:   K_orig is the output canvas → scale to outW/outH
@@ -830,7 +830,7 @@ private:
             const int kOrigH = (_mode != 0) ? outH : inH;
             _effectiveOrigFocal(kOrigW, kOrigH, ofx, ofy, ocx, ocy);
         } else {
-            ofx = nfx; ofy = nfy; ocx = ncx; ocy = ncy;
+            ofx = fx; ofy = fy; ocx = cx; ocy = cy;
         }
 
         // ── Build maps ────────────────────────────────────────────────────────
@@ -866,7 +866,7 @@ private:
                         const double scale = (r > EPS) ? theta_d / r : 1.0;
                         const double xd = xu * scale;
                         const double yd = yu * scale;
-                        // Project through K_orig (= K_new in standard mode)
+                        // Project through K_orig
                         pX[col] = static_cast<float>(xd * ofx + ocx);
                         pY[col] = static_cast<float>(yd * ofy + ocy);
 
@@ -920,11 +920,12 @@ private:
                         // PERSPECTIVE DISTORT
                         // Output pixel in K_orig space → source pixel in K_new (input) space.
                         // Fixed-point iterate to invert the distortion model
-                        // (same scheme as OpenCV undistortPoints).
+                        // (OpenCV undistortPoints stops at 5 iterations, which leaves
+                        // several pixels of error in wide-angle corners).
                         const double xd = (col - ocx) / ofx;
                         const double yd = (row - ocy) / ofy;
                         double xu = xd, yu = yd;
-                        for (int iter = 0; iter < 10; ++iter) {
+                        for (int iter = 0; iter < 40; ++iter) {
                             const double r2 = xu*xu + yu*yu;
                             const double r4 = r2*r2, r6 = r4*r2;
                             const double denom = 1.0 + _k4*r2 + _k5*r4 + _k6*r6;
@@ -934,6 +935,7 @@ private:
                             const double ey = yd - (yu*d + _p1*(r2 + 2.0*yu*yu) + 2.0*_p2*xu*yu);
                             xu += ex;
                             yu += ey;
+                            if (std::abs(ex) + std::abs(ey) < 1e-10) break;
                         }
                         // Project undistorted coords through K_new to get source pixel
                         pX[col] = static_cast<float>(xu * nfx + ncx);

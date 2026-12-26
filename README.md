@@ -375,9 +375,10 @@ nuke-lens-distort-cv/
   work is done in plain single-threaded C++ loops. Only
   `cv::fisheye::estimateNewCameraMatrixForUndistortRectify` is called from
   OpenCV (pure matrix math, no threading).
-- **Perspective distort** uses 10-iteration fixed-point (successive-
-  approximation) iteration to invert the Brown-Conrady model — the same
-  scheme as OpenCV's `undistortPoints`. **Perspective undistort** applies
+- **Perspective distort** uses fixed-point (successive-approximation)
+  iteration, up to 40 steps, to invert the Brown-Conrady model. OpenCV's
+  `undistortPoints` stops at 5 iterations, so results differ from it in the
+  corners of wide-angle lenses. **Perspective undistort** applies
   the forward model directly. The output camera matrix equals K (matching Python's `K.copy()`
   behaviour); the Alpha knob has no effect in perspective mode.
 - **Fisheye distort** uses Newton iteration on θ to invert the equidistant
